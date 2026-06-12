@@ -8,8 +8,13 @@
 //! Фаза 2: ANSI/VT интерпретатор (vte) разбирает escape-коды в грид (vt.rs).
 //! Фаза 4: CRT-шейдеры (scanline + chromatic) поверх буфера терминала.
 //!
-//! ВАЖНО: запускать из корня репозитория (где лежит папка `res`),
-//!        т.к. ресурсы грузятся по относительному пути "res".
+//! Ресурсы (`res/`) ищутся автоматически — рядом с .exe, на два уровня выше
+//! (корень проекта) или в текущей директории, см. `find_res_dir`.
+
+// В release прячем консольное окно (GUI-приложение) — иначе Windows открывает
+// вторую, консольную, рамку рядом с окном терминала. В debug консоль оставляем
+// для логов raylib и паник.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod pty;
 mod vt;
@@ -26,6 +31,32 @@ use vt::Term;
 const COLS: u32 = 80;
 const ROWS: u32 = 24;
 
+/// Иконка окна (панель задач + угол окна). Зашита в бинарь, чтобы не зависеть
+/// от внешних файлов. 256×256 PNG.
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../voidterm.png");
+
+/// Найти папку `res` независимо от рабочей директории: рядом с .exe, на два
+/// уровня выше .exe (target/<profile>/ -> корень проекта) и в CWD. Возвращаем
+/// первый путь, где есть `term_manifest.toml`; иначе "res" (упадёт с понятной
+/// ошибкой).
+fn find_res_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("res")); // res рядом с .exe (дистрибутив)
+            candidates.push(dir.join("..").join("..").join("res")); // корень проекта (dev)
+        }
+    }
+    candidates.push(PathBuf::from("res")); // относительно CWD (cargo run)
+    for c in &candidates {
+        if c.join("term_manifest.toml").is_file() {
+            return c.clone();
+        }
+    }
+    PathBuf::from("res")
+}
+
 fn main() {
     // --- Окно ---
     let (mut rl, thread) = raylib::init()
@@ -35,9 +66,19 @@ fn main() {
         .build();
     rl.set_target_fps(60);
 
+    // Иконка окна (заголовок/угол + панель задач во время работы).
+    if let Ok(icon) = Image::load_image_from_mem(".png", WINDOW_ICON_PNG) {
+        rl.set_window_icon(&icon);
+    }
+
     // --- Движок + ресурсы ---
+    // Папку `res` ищем независимо от того, откуда запущен бинарь: рядом с .exe
+    // (дистрибутив), на два уровня выше .exe (target/<profile>/ -> корень
+    // проекта, т.е. двойной клик по собранному .exe) и в текущей директории
+    // (cargo run / запуск из корня).
+    let res_dir = find_res_dir();
     let mut vg = VoidGrid::new();
-    let mut provider = voidgrid_resource_packs::DirProvider::new("res");
+    let mut provider = voidgrid_resource_packs::DirProvider::new(res_dir);
     vg.init(&mut rl, &thread);
 
     let mut hierarchy = Hierarchy::new();
