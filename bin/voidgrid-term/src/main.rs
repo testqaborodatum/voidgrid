@@ -5,6 +5,8 @@
 //!         цикл и печатается в буфер «как есть». ANSI/VT escape-коды на этом
 //!         этапе ещё не разбираются (Фаза 2) и будут видны как мусорные
 //!         символы — это нормально, цель фазы: убедиться, что байты текут.
+//! Фаза 2: ANSI/VT интерпретатор (vte) разбирает escape-коды в грид (vt.rs).
+//! Фаза 4: CRT-шейдеры (scanline + chromatic) поверх буфера терминала.
 //!
 //! ВАЖНО: запускать из корня репозитория (где лежит папка `res`),
 //!        т.к. ресурсы грузятся по относительному пути "res".
@@ -62,6 +64,18 @@ fn main() {
     let default_bg = Color::BLANK;
     let mut term = Term::new(term_buf, COLS, ROWS, default_fg, default_bg);
 
+    // CRT-шейдеры (scanline + chromatic) подключены к term_buf в манифесте.
+    // scanline.fs питается auto-uniform'ами (time/resolution), а chromatic.fs
+    // ждёт uniform `offset` (смещение каналов в пикселях) от приложения —
+    // движок его автоматически не выставляет, поэтому шлём сами каждый кадр.
+    // load_shader возвращает уже закешированный ключ (тот же, что подцепил
+    // манифест), повторной загрузки не происходит.
+    let chromatic = vg
+        .grids
+        .assets
+        .load_shader(&mut provider, &mut rl, &thread, "assets/chromatic.fs")
+        .expect("Не удалось получить ключ chromatic-шейдера");
+
     // --- Запуск PowerShell через ConPTY ---
     let pty = Pty::spawn(COLS as u16, ROWS as u16)
         .expect("Не удалось запустить PowerShell через ConPTY");
@@ -73,6 +87,14 @@ fn main() {
         while let Some(bytes) = pty.try_recv() {
             term.feed(&mut vg.grids, &bytes);
         }
+
+        // Лёгкое «дыхание» хроматической аберрации (~0.3..1.5 px) — заметно,
+        // но не мешает читать текст. (В демо размах больше: *1.5 + 1.5.)
+        // chromatic.fs сдвигает только R/B каналы, а текст почти чисто-зелёный
+        // (доминирующий G не двигается), поэтому фринджинг проявляется слабо —
+        // берём заметный размах ~1.5..3.5 px, иначе эффекта на глаз не видно.
+        let aberration = (vg.renderer.shader_time() * 2.0).sin() * 1.0 + 2.5;
+        vg.grids.assets.set_shader_float(chromatic, "offset", aberration);
 
         // Собираем список отрисовки из иерархии.
         let render_list = hierarchy.collect_render_list(|b| {

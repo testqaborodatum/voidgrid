@@ -14,10 +14,18 @@ void main() {
     float offsetX = offset / texSize.x;
     
     // Сэмплируем каналы с разным смещением
-    float r = texture(texture0, fragTexCoord + vec2(-offsetX, 0.0)).r;
-    float g = texture(texture0, fragTexCoord).g;
-    float b = texture(texture0, fragTexCoord + vec2(offsetX, 0.0)).b;
-    float a = texture(texture0, fragTexCoord).a;
-    
+    vec4 cL = texture(texture0, fragTexCoord + vec2(-offsetX, 0.0));
+    vec4 cC = texture(texture0, fragTexCoord);
+    vec4 cR = texture(texture0, fragTexCoord + vec2(offsetX, 0.0));
+
+    float r = cL.r;
+    float g = cC.g;
+    float b = cR.b;
+
+    // Альфа — по объединению всех трёх сэмплов, иначе красный/синий «призрак»
+    // за краем глифа (где центральный пиксель прозрачен) обрезается до нуля,
+    // и хроматическая каёмка вообще не рисуется.
+    float a = max(cL.a, max(cC.a, cR.a));
+
     finalColor = vec4(r, g, b, a) * fragColor;
 }

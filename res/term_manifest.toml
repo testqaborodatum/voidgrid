@@ -5,8 +5,11 @@ version = "1.0"
 [assets.atlases]
 tx2 = "assets/tx02.toml"
 
-# Шейдеров пока нет (MVP). Поле обязательно — оставляем пустым.
+# CRT-шейдеры: glow (ореол фосфора) + сканлайны + хроматическая аберрация (Phase 4).
 [assets.shaders]
+glow = "assets/glow.fs"
+scanline = "assets/scanline.fs"
+chromatic = "assets/chromatic.fs"
 
 [mounts]
 "/fonts/tx2" = "tx2"
@@ -25,3 +28,6 @@ height = 24
 glyphset = "mono"
 z_index = 0
 dynamic = true
+# Порядок прохода: ореол по яркому фосфору -> сканлайны -> хроматическая аберрация.
+shaders = ["glow", "scanline", "chromatic"]
+shader_padding = 12
