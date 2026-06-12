@@ -10,15 +10,16 @@
 //!        т.к. ресурсы грузятся по относительному пути "res".
 
 mod pty;
+mod vt;
 
 use raylib::prelude::*;
 
 use voidgrid::hierarchy::Hierarchy;
 use voidgrid::pack_loader::PackLoader;
-use voidgrid::terminal::Action;
 use voidgrid::VoidGrid;
 
 use pty::Pty;
+use vt::Term;
 
 const COLS: u32 = 80;
 const ROWS: u32 = 24;
@@ -48,16 +49,18 @@ fn main() {
     )
     .expect("Не удалось загрузить term_manifest.toml (запущено из корня репозитория?)");
 
-    vg.terminal.register_buffers(pack.buffers.clone());
     let term_buf = pack.buffers["term_buf"];
-
-    // Делаем буфер активным для печати (курсор в 0,0, цвета по умолчанию).
-    vg.terminal.active_buffer = Some(term_buf);
 
     // Подгоняем окно под сетку COLS×ROWS по размеру тайла глифсета.
     let gs = vg.grids.get(term_buf).unwrap().glyphset();
     let (tile_w, tile_h) = vg.grids.assets.glyphset_size(gs).unwrap();
     rl.set_window_size((COLS * tile_w) as i32, (ROWS * tile_h) as i32);
+
+    // ANSI/VT интерпретатор. Фосфорно-зелёный по умолчанию (CRT-стилистика),
+    // прозрачный фон (сквозь него виден тёмный фон окна).
+    let default_fg = Color::new(80, 240, 120, 255);
+    let default_bg = Color::BLANK;
+    let mut term = Term::new(term_buf, COLS, ROWS, default_fg, default_bg);
 
     // --- Запуск PowerShell через ConPTY ---
     let pty = Pty::spawn(COLS as u16, ROWS as u16)
@@ -66,13 +69,9 @@ fn main() {
 
     // --- Главный цикл ---
     while !rl.window_should_close() {
-        // Дренируем вывод PowerShell за этот кадр.
+        // Дренируем вывод PowerShell за этот кадр и прогоняем через VT-парсер.
         while let Some(bytes) = pty.try_recv() {
-            // Phase 1: печать «как есть». Escape-последовательности тут ещё
-            // не интерпретируются — это задача Phase 2 (vte-парсер).
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            vg.terminal
-                .apply_action(&mut vg.grids, Action::PrintString(text));
+            term.feed(&mut vg.grids, &bytes);
         }
 
         // Собираем список отрисовки из иерархии.
