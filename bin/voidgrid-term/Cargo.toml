@@ -1,0 +1,12 @@
+[package]
+name = "voidgrid-term"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+raylib = { workspace = true }
+anyhow = { workspace = true }
+portable-pty = { workspace = true }
+vte = { workspace = true }
+voidgrid = { path = "../../crates/voidgrid-core" }
+voidgrid-resource-packs = { path = "../../crates/voidgrid-resource-packs" }

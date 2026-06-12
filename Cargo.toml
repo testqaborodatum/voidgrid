@@ -4,7 +4,8 @@ members = [
     "crates/voidgrid-vtp",
     "crates/voidgrid-core",
     "crates/voidgrid-resource-packs",
-    "bin/voidgrid-demo"
+    "bin/voidgrid-demo",
+    "bin/voidgrid-term"
 ]
 
 [workspace.dependencies]
@@ -18,3 +19,5 @@ puffin = "0.19.1"
 puffin_http = "0.16.1"
 zip = "2.4.2"
 toml = "0.8"
+portable-pty = "0.8"
+vte = "0.13"

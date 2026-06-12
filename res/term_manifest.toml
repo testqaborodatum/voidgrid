@@ -1,0 +1,27 @@
+# Минимальная сцена для voidgrid-term: один полноэкранный буфер-терминал.
+name = "VoidGrid Terminal"
+version = "1.0"
+
+[assets.atlases]
+tx2 = "assets/tx02.toml"
+
+# Шейдеров пока нет (MVP). Поле обязательно — оставляем пустым.
+[assets.shaders]
+
+[mounts]
+"/fonts/tx2" = "tx2"
+
+[glyphsets.mono]
+compose = [
+    { node = "/fonts/tx2" },
+]
+
+[[scene.nodes]]
+id = "term_buf"
+type = "buffer"
+name = "term"
+width = 80
+height = 24
+glyphset = "mono"
+z_index = 0
+dynamic = true
