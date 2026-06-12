@@ -5,6 +5,7 @@ in vec4 fragColor;
 
 uniform sampler2D texture0;
 uniform vec2 resolution;
+uniform float bloomIntensity; // сила свечения (задаётся приложением per-цвет)
 
 out vec4 finalColor;
 
@@ -14,8 +15,12 @@ const float RADIUS = 8.0;           // Можно смело крутить до
 const float GOLDEN_ANGLE = 2.39996323;
 
 // --- НАСТРОЙКИ СВЕТА И ЭКСПОЗИЦИИ ---
-const float bloomIntensity = 2.0;   // Сила свечения
-const float threshold = 0.55;       // Снизил порог, чтобы даже тусклые цвета давали ореол
+// bloomIntensity вынесен в uniform (см. выше) — приложение задаёт разную силу
+// для зелёного и оранжевого фосфора.
+const float threshold = 0.35;       // Низкий порог: и оранжевый фосфор (luma~0.5),
+                                    // и зелёный (luma~0.75) дают ореол. Формула luma
+                                    // сильно весит зелёный, поэтому при 0.55 оранжевый
+                                    // не проходил порог и не светился.
 const float gamma = 2;
 
 // --- УПРАВЛЕНИЕ "ПЛЕНКОЙ" (Path to White) ---

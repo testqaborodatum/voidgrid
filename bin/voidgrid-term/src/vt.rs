@@ -58,6 +58,32 @@ impl Term {
         self.state.cy = self.state.cy.min(self.state.rows - 1);
     }
 
+    /// Переключить «фосфорный» цвет терминала на лету.
+    ///
+    /// Меняет default_fg и перекрашивает уже выведенные ячейки, которые
+    /// печатались текущим default-цветом. Ячейки с явно заданным ANSI-цветом
+    /// (через SGR) не трогаем — так раскрашенный вывод не уплощается.
+    pub fn set_phosphor(&mut self, grids: &mut Grids, fg: Color) {
+        let old = self.state.default_fg;
+        if color_eq(self.state.fg, old) {
+            // текущий SGR-атрибут шёл по умолчанию — пусть следует за новым
+            self.state.fg = fg;
+        }
+        self.state.default_fg = fg;
+
+        let (w, h, buf) = (self.state.cols, self.state.rows, self.state.buf);
+        for y in 0..h {
+            for x in 0..w {
+                if let Some(mut c) = grids.get(buf).and_then(|b| b.get(x, y)) {
+                    if color_eq(c.fcolor, old) {
+                        c.fcolor = fg;
+                        grids.set_char(buf, x, y, c);
+                    }
+                }
+            }
+        }
+    }
+
     /// Скормить очередную порцию байт вывода PowerShell.
     pub fn feed(&mut self, grids: &mut Grids, bytes: &[u8]) {
         let mut perf = Performer { s: &mut self.state, g: grids };
@@ -271,6 +297,11 @@ impl<'a> Perform for Performer<'a> {
             _ => {}
         }
     }
+}
+
+/// Покомпонентное сравнение цветов (у raylib::Color нет гарантии PartialEq).
+fn color_eq(a: Color, b: Color) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
 }
 
 /// 16 базовых ANSI-цветов (нормальные и яркие).
