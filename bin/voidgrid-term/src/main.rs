@@ -64,9 +64,12 @@ fn main() {
     // оранжевый сматчен по скриншоту монитора (#FF6600).
     const PHOSPHOR_GREEN: Color = Color::new(0, 255, 127, 255);
     const PHOSPHOR_AMBER: Color = Color::new(255, 102, 0, 255);
+    // Фон окна (и «прорезь» глифа под курсором/выделением в реверс-видео).
+    const WINDOW_BG: Color = Color::new(8, 8, 8, 255);
     let default_bg = Color::BLANK;
     let mut green_active = true;
-    let mut term = Term::new(term_buf, COLS, ROWS, PHOSPHOR_GREEN, default_bg);
+    // primary — выбранный цвет, accent — контрастный (для ошибок).
+    let mut term = Term::new(term_buf, COLS, ROWS, PHOSPHOR_GREEN, PHOSPHOR_AMBER, default_bg);
 
     // CRT-шейдеры (scanline + chromatic) подключены к term_buf в манифесте.
     // scanline.fs питается auto-uniform'ами (time/resolution), а chromatic.fs
@@ -99,21 +102,24 @@ fn main() {
 
     // --- Главный цикл ---
     while !rl.window_should_close() {
-        // F2 — переключение фосфорного цвета на лету (зелёный ↔ оранжевый).
+        // F2 — переключение фосфора на лету. primary↔accent меняются местами:
+        // основной текст принимает выбранный цвет, ошибки — контрастный.
         if rl.is_key_pressed(KeyboardKey::KEY_F2) {
             green_active = !green_active;
-            let (fg, glow_amt) = if green_active {
-                (PHOSPHOR_GREEN, GLOW_GREEN)
+            let (primary, accent, glow_amt) = if green_active {
+                (PHOSPHOR_GREEN, PHOSPHOR_AMBER, GLOW_GREEN)
             } else {
-                (PHOSPHOR_AMBER, GLOW_AMBER)
+                (PHOSPHOR_AMBER, PHOSPHOR_GREEN, GLOW_AMBER)
             };
-            term.set_phosphor(&mut vg.grids, fg);
+            term.set_colors(&mut vg.grids, primary, accent);
             vg.grids.assets.set_shader_float(glow, "bloomIntensity", glow_amt);
         }
 
         // --- Ввод с клавиатуры -> PowerShell (Phase 3) ---
         let ctrl = rl.is_key_down(KeyboardKey::KEY_LEFT_CONTROL)
             || rl.is_key_down(KeyboardKey::KEY_RIGHT_CONTROL);
+        let shift = rl.is_key_down(KeyboardKey::KEY_LEFT_SHIFT)
+            || rl.is_key_down(KeyboardKey::KEY_RIGHT_SHIFT);
 
         // Очередь «нажатых клавиш» осушаем каждый кадр (иначе при Ctrl всплыл бы
         // бэклог). При зажатом Ctrl буква -> управляющий байт: Ctrl+C=0x03,
@@ -121,6 +127,7 @@ fn main() {
         while let Some(key) = rl.get_key_pressed() {
             let code = key as u32;
             if ctrl && (65..=90).contains(&code) {
+                term.clear_selection();
                 pty.write_input(&[(code - 64) as u8]);
             }
         }
@@ -129,12 +136,32 @@ fn main() {
         // осушаем всегда; при Ctrl символы не шлём — это комбинации, не текст.
         while let Some(ch) = rl.get_char_pressed() {
             if !ctrl {
+                term.clear_selection();
                 let mut buf = [0u8; 4];
                 pty.write_input(ch.encode_utf8(&mut buf).as_bytes());
             }
         }
 
-        // Спец-клавиши -> VT-последовательности (с авто-повтором при удержании).
+        // Стрелки: Shift+стрелка выделяет текст (в PTY не шлём), обычная стрелка
+        // идёт в PowerShell (история/редактирование строки) и снимает выделение.
+        const ARROWS: &[(KeyboardKey, char, &[u8])] = &[
+            (KeyboardKey::KEY_UP, 'A', b"\x1b[A"),
+            (KeyboardKey::KEY_DOWN, 'B', b"\x1b[B"),
+            (KeyboardKey::KEY_RIGHT, 'C', b"\x1b[C"),
+            (KeyboardKey::KEY_LEFT, 'D', b"\x1b[D"),
+        ];
+        for &(key, dir, seq) in ARROWS {
+            if rl.is_key_pressed(key) || rl.is_key_pressed_repeat(key) {
+                if shift {
+                    term.extend_selection(dir);
+                } else {
+                    term.clear_selection();
+                    pty.write_input(seq);
+                }
+            }
+        }
+
+        // Прочие спец-клавиши -> VT-последовательности (с авто-повтором).
         // Backspace шлём как DEL (0x7f) — то, что ждёт PSReadLine под ConPTY.
         const SPECIAL: &[(KeyboardKey, &[u8])] = &[
             (KeyboardKey::KEY_ENTER, b"\r"),
@@ -142,10 +169,6 @@ fn main() {
             (KeyboardKey::KEY_BACKSPACE, b"\x7f"),
             (KeyboardKey::KEY_TAB, b"\t"),
             (KeyboardKey::KEY_ESCAPE, b"\x1b"),
-            (KeyboardKey::KEY_UP, b"\x1b[A"),
-            (KeyboardKey::KEY_DOWN, b"\x1b[B"),
-            (KeyboardKey::KEY_RIGHT, b"\x1b[C"),
-            (KeyboardKey::KEY_LEFT, b"\x1b[D"),
             (KeyboardKey::KEY_HOME, b"\x1b[H"),
             (KeyboardKey::KEY_END, b"\x1b[F"),
             (KeyboardKey::KEY_DELETE, b"\x1b[3~"),
@@ -154,6 +177,7 @@ fn main() {
         ];
         for &(key, seq) in SPECIAL {
             if rl.is_key_pressed(key) || rl.is_key_pressed_repeat(key) {
+                term.clear_selection();
                 pty.write_input(seq);
             }
         }
@@ -179,12 +203,20 @@ fn main() {
             (0, 0, 1, 1)
         });
 
+        // Курсор/выделение: накладываем реверс-видео overlay перед отрисовкой
+        // (он запекается в текстуру и тоже светится через шейдеры), затем
+        // восстанавливаем перекрытые ячейки.
+        let blink_on = (vg.renderer.shader_time() * 2.0) as i64 % 2 == 0;
+        term.apply_overlay(&mut vg.grids, blink_on, WINDOW_BG);
+
         vg.render_offscreen(&mut rl, &thread, &render_list);
 
         {
             let mut d = rl.begin_drawing(&thread);
-            d.clear_background(Color::new(8, 8, 8, 255));
+            d.clear_background(WINDOW_BG);
             vg.draw(&mut d, &render_list);
         }
+
+        term.clear_overlay(&mut vg.grids);
     }
 }

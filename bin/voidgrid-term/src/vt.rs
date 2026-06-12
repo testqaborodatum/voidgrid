@@ -23,15 +23,33 @@ struct TermState {
     rows: u32,
     cx: u32,
     cy: u32,
+    /// Текущий цвет печати: либо `primary` (обычный текст), либо `accent`
+    /// (ошибки). Терминал монохромный — других цветов не бывает.
     fg: Color,
     bg: Color,
-    default_fg: Color,
+    /// Основной фосфор (выбранный цвет) и контрастный (для ошибок).
+    primary: Color,
+    accent: Color,
     default_bg: Color,
     saved: Option<(u32, u32)>,
+    /// Видимость курсора (DECTCEM, ?25h/l).
+    cursor_visible: bool,
+    /// Выделение Shift+стрелками: (якорь, голова) в линейных индексах y*cols+x.
+    sel: Option<(usize, usize)>,
+    /// Ячейки, перекрытые overlay (курсор/выделение), для восстановления
+    /// после отрисовки кадра.
+    overlay: Vec<(u32, u32, Character)>,
 }
 
 impl Term {
-    pub fn new(buf: BufferKey, cols: u32, rows: u32, default_fg: Color, default_bg: Color) -> Self {
+    pub fn new(
+        buf: BufferKey,
+        cols: u32,
+        rows: u32,
+        primary: Color,
+        accent: Color,
+        default_bg: Color,
+    ) -> Self {
         Self {
             parser: Parser::new(),
             state: TermState {
@@ -40,11 +58,15 @@ impl Term {
                 rows,
                 cx: 0,
                 cy: 0,
-                fg: default_fg,
+                fg: primary,
                 bg: default_bg,
-                default_fg,
+                primary,
+                accent,
                 default_bg,
                 saved: None,
+                cursor_visible: true,
+                sel: None,
+                overlay: Vec::new(),
             },
         }
     }
@@ -58,29 +80,94 @@ impl Term {
         self.state.cy = self.state.cy.min(self.state.rows - 1);
     }
 
-    /// Переключить «фосфорный» цвет терминала на лету.
-    ///
-    /// Меняет default_fg и перекрашивает уже выведенные ячейки, которые
-    /// печатались текущим default-цветом. Ячейки с явно заданным ANSI-цветом
-    /// (через SGR) не трогаем — так раскрашенный вывод не уплощается.
-    pub fn set_phosphor(&mut self, grids: &mut Grids, fg: Color) {
-        let old = self.state.default_fg;
-        if color_eq(self.state.fg, old) {
-            // текущий SGR-атрибут шёл по умолчанию — пусть следует за новым
-            self.state.fg = fg;
-        }
-        self.state.default_fg = fg;
+    /// Сменить фосфорную пару (основной/контрастный) на лету и перекрасить
+    /// уже выведенный текст: обычные ячейки -> новый primary, ошибки -> accent.
+    pub fn set_colors(&mut self, grids: &mut Grids, primary: Color, accent: Color) {
+        let (old_p, old_a) = (self.state.primary, self.state.accent);
+
+        // Текущий SGR-цвет следует за своим «ведром».
+        self.state.fg = if color_eq(self.state.fg, old_a) { accent } else { primary };
+        self.state.primary = primary;
+        self.state.accent = accent;
 
         let (w, h, buf) = (self.state.cols, self.state.rows, self.state.buf);
         for y in 0..h {
             for x in 0..w {
                 if let Some(mut c) = grids.get(buf).and_then(|b| b.get(x, y)) {
-                    if color_eq(c.fcolor, old) {
-                        c.fcolor = fg;
-                        grids.set_char(buf, x, y, c);
-                    }
+                    let new = if color_eq(c.fcolor, old_a) {
+                        accent
+                    } else if color_eq(c.fcolor, old_p) {
+                        primary
+                    } else {
+                        continue;
+                    };
+                    c.fcolor = new;
+                    grids.set_char(buf, x, y, c);
                 }
             }
+        }
+    }
+
+    /// Расширить выделение Shift+стрелкой. При первом нажатии якорь ставится
+    /// в текущую позицию курсора. `dir`: 'A' вверх, 'B' вниз, 'C' вправо,
+    /// 'D' влево (как в CSI-стрелках).
+    pub fn extend_selection(&mut self, dir: char) {
+        let cols = self.state.cols as usize;
+        let max_idx = (self.state.cols * self.state.rows).saturating_sub(1) as usize;
+        let cursor_idx = (self.state.cy * self.state.cols + self.state.cx) as usize;
+
+        let (anchor, head) = self.state.sel.unwrap_or((cursor_idx, cursor_idx));
+        let new_head = match dir {
+            'D' => head.saturating_sub(1),
+            'C' => (head + 1).min(max_idx),
+            'A' => head.saturating_sub(cols),
+            'B' => (head + cols).min(max_idx),
+            _ => head,
+        };
+        self.state.sel = Some((anchor, new_head));
+    }
+
+    /// Снять выделение (любой ввод, кроме Shift+стрелок).
+    pub fn clear_selection(&mut self) {
+        self.state.sel = None;
+    }
+
+    /// Наложить overlay перед отрисовкой кадра: при активном выделении —
+    /// реверс-видео по диапазону, иначе мигающий блок-курсор. Под перекрытыми
+    /// ячейками сохраняем оригиналы — вернуть их надо [`Self::clear_overlay`].
+    pub fn apply_overlay(&mut self, grids: &mut Grids, blink_on: bool, dark: Color) {
+        let cells = self.state.cols * self.state.rows;
+        if let Some((a, h)) = self.state.sel {
+            let (lo, hi) = (a.min(h), a.max(h));
+            for idx in lo..=hi.min(cells.saturating_sub(1) as usize) {
+                let x = (idx as u32) % self.state.cols;
+                let y = (idx as u32) / self.state.cols;
+                self.reverse_cell(grids, x, y, dark);
+            }
+        } else if self.state.cursor_visible && blink_on {
+            let x = self.state.cx.min(self.state.cols - 1);
+            let y = self.state.cy.min(self.state.rows - 1);
+            self.reverse_cell(grids, x, y, dark);
+        }
+    }
+
+    /// Перекрасить ячейку в реверс-видео (фон = фосфор, глиф тёмный), сохранив
+    /// оригинал для восстановления.
+    fn reverse_cell(&mut self, grids: &mut Grids, x: u32, y: u32, dark: Color) {
+        let buf = self.state.buf;
+        if let Some(under) = grids.get(buf).and_then(|b| b.get(x, y)) {
+            let mut block = under.clone();
+            block.bcolor = self.state.primary;
+            block.fcolor = dark;
+            self.state.overlay.push((x, y, under));
+            grids.set_char(buf, x, y, block);
+        }
+    }
+
+    /// Вернуть все ячейки, перекрытые overlay (после отрисовки кадра).
+    pub fn clear_overlay(&mut self, grids: &mut Grids) {
+        for (x, y, under) in self.state.overlay.drain(..) {
+            grids.set_char(self.state.buf, x, y, under);
         }
     }
 
@@ -103,7 +190,7 @@ struct Performer<'a> {
 impl<'a> Performer<'a> {
     #[inline]
     fn blank(&self) -> Character {
-        Character::new(32, 0, self.s.default_fg, self.s.default_bg)
+        Character::new(32, 0, self.s.primary, self.s.default_bg)
     }
 
     fn put_char(&mut self, ch: char) {
@@ -194,41 +281,37 @@ impl<'a> Performer<'a> {
         }
     }
 
+    /// SGR в монохромной модели: терминал рисует всё основным фосфором
+    /// (`primary`), и только «красный» (ошибки PowerShell) — контрастным
+    /// (`accent`). Фоновые цвета игнорируем — фон всегда прозрачный.
     fn sgr(&mut self, v: &[u16]) {
         if v.is_empty() {
-            self.s.fg = self.s.default_fg;
-            self.s.bg = self.s.default_bg;
+            self.s.fg = self.s.primary;
             return;
         }
         let mut i = 0;
         while i < v.len() {
             match v[i] {
-                0 => {
-                    self.s.fg = self.s.default_fg;
-                    self.s.bg = self.s.default_bg;
-                }
-                30..=37 => self.s.fg = ansi16(v[i] - 30, false),
-                90..=97 => self.s.fg = ansi16(v[i] - 90, true),
-                40..=47 => self.s.bg = ansi16(v[i] - 40, false),
-                100..=107 => self.s.bg = ansi16(v[i] - 100, true),
-                39 => self.s.fg = self.s.default_fg,
-                49 => self.s.bg = self.s.default_bg,
-                38 | 48 => {
-                    let is_fg = v[i] == 38;
+                0 | 39 => self.s.fg = self.s.primary,
+                31 | 91 => self.s.fg = self.s.accent,            // красный -> ошибка
+                30 | 32..=37 | 90 | 92..=97 => self.s.fg = self.s.primary,
+                38 => {
                     if let Some(&kind) = v.get(i + 1) {
-                        if kind == 2 && i + 4 < v.len() {
-                            let c = Color::new(v[i + 2] as u8, v[i + 3] as u8, v[i + 4] as u8, 255);
-                            if is_fg { self.s.fg = c } else { self.s.bg = c }
-                            i += 5;
-                            continue;
-                        } else if kind == 5 && i + 2 < v.len() {
-                            let c = color256(v[i + 2]);
-                            if is_fg { self.s.fg = c } else { self.s.bg = c }
+                        if kind == 5 && i + 2 < v.len() {
+                            let n = v[i + 2];
+                            self.s.fg = if n == 1 || n == 9 { self.s.accent } else { self.s.primary };
                             i += 3;
+                            continue;
+                        } else if kind == 2 && i + 4 < v.len() {
+                            let (r, g, b) = (v[i + 2], v[i + 3], v[i + 4]);
+                            let red = r >= 128 && r > g + 40 && r > b + 40;
+                            self.s.fg = if red { self.s.accent } else { self.s.primary };
+                            i += 5;
                             continue;
                         }
                     }
                 }
+                // фоновые коды (40-49, 100-107, 48) и атрибуты — игнорируем
                 _ => {}
             }
             i += 1;
@@ -252,8 +335,17 @@ impl<'a> Perform for Performer<'a> {
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, c: char) {
-        // Приватные режимы (?25h/l, ?1049h и т.п.) — пока игнорируем (Phase 3/4).
+        // Приватные режимы (DEC). Обрабатываем видимость курсора (?25h/l);
+        // остальное (alt-screen ?1049 и т.п.) пока игнорируем.
         if intermediates.first() == Some(&b'?') {
+            if c == 'h' || c == 'l' {
+                let show = c == 'h';
+                for p in params.iter().map(|p| p.first().copied().unwrap_or(0)) {
+                    if p == 25 {
+                        self.s.cursor_visible = show;
+                    }
+                }
+            }
             return;
         }
         let v: Vec<u16> = params.iter().map(|p| p.first().copied().unwrap_or(0)).collect();
@@ -290,7 +382,7 @@ impl<'a> Perform for Performer<'a> {
             b'c' => {                                            // RIS — полный сброс
                 self.s.cx = 0;
                 self.s.cy = 0;
-                self.s.fg = self.s.default_fg;
+                self.s.fg = self.s.primary;
                 self.s.bg = self.s.default_bg;
                 self.clear_cells(0, 0, self.s.cols - 1, self.s.rows - 1);
             }
@@ -302,34 +394,4 @@ impl<'a> Perform for Performer<'a> {
 /// Покомпонентное сравнение цветов (у raylib::Color нет гарантии PartialEq).
 fn color_eq(a: Color, b: Color) -> bool {
     a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
-}
-
-/// 16 базовых ANSI-цветов (нормальные и яркие).
-fn ansi16(idx: u16, bright: bool) -> Color {
-    const N: [(u8, u8, u8); 8] = [
-        (0, 0, 0), (170, 0, 0), (0, 170, 0), (170, 85, 0),
-        (0, 0, 170), (170, 0, 170), (0, 170, 170), (170, 170, 170),
-    ];
-    const B: [(u8, u8, u8); 8] = [
-        (85, 85, 85), (255, 85, 85), (85, 255, 85), (255, 255, 85),
-        (85, 85, 255), (255, 85, 255), (85, 255, 255), (255, 255, 255),
-    ];
-    let (r, g, b) = if bright { B[(idx & 7) as usize] } else { N[(idx & 7) as usize] };
-    Color::new(r, g, b, 255)
-}
-
-/// xterm 256-цветовая палитра → RGB.
-fn color256(i: u16) -> Color {
-    let i = i as u32;
-    if i < 16 {
-        return ansi16((i & 7) as u16, i >= 8);
-    }
-    if (16..=231).contains(&i) {
-        let i = i - 16;
-        let lvl = |v: u32| -> u8 { if v == 0 { 0 } else { (55 + 40 * v) as u8 } };
-        return Color::new(lvl(i / 36 % 6), lvl(i / 6 % 6), lvl(i % 6), 255);
-    }
-    // 232..=255 — оттенки серого
-    let g = (8 + 10 * (i - 232)) as u8;
-    Color::new(g, g, g, 255)
 }
