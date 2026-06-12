@@ -80,11 +80,10 @@ fn main() {
         .load_shader(&mut provider, &mut rl, &thread, "assets/chromatic.fs")
         .expect("Не удалось получить ключ chromatic-шейдера");
 
-    // glow.fs: силу ореола (`bloomIntensity`) задаём отдельно для каждого цвета —
-    // зелёный фосфор сам по себе яркий (luma~0.75), оранжевый тусклее (luma~0.5),
-    // поэтому зелёному даём меньше свечения, оранжевому больше.
+    // glow.fs: силу ореола (`bloomIntensity`) задаём отдельно для каждого цвета.
+    // Оранжевому даём на 10% больше зелёного.
     const GLOW_GREEN: f32 = 1.4;
-    const GLOW_AMBER: f32 = 2.8;
+    const GLOW_AMBER: f32 = GLOW_GREEN * 1.1;
     let glow = vg
         .grids
         .assets
@@ -93,7 +92,7 @@ fn main() {
     vg.grids.assets.set_shader_float(glow, "bloomIntensity", GLOW_GREEN);
 
     // --- Запуск PowerShell через ConPTY ---
-    let pty = Pty::spawn(COLS as u16, ROWS as u16)
+    let mut pty = Pty::spawn(COLS as u16, ROWS as u16)
         .expect("Не удалось запустить PowerShell через ConPTY");
     println!("PowerShell запущен через ConPTY ({}x{})", COLS, ROWS);
     println!("F2 — переключить фосфор (зелёный ↔ оранжевый)");
@@ -110,6 +109,53 @@ fn main() {
             };
             term.set_phosphor(&mut vg.grids, fg);
             vg.grids.assets.set_shader_float(glow, "bloomIntensity", glow_amt);
+        }
+
+        // --- Ввод с клавиатуры -> PowerShell (Phase 3) ---
+        let ctrl = rl.is_key_down(KeyboardKey::KEY_LEFT_CONTROL)
+            || rl.is_key_down(KeyboardKey::KEY_RIGHT_CONTROL);
+
+        // Очередь «нажатых клавиш» осушаем каждый кадр (иначе при Ctrl всплыл бы
+        // бэклог). При зажатом Ctrl буква -> управляющий байт: Ctrl+C=0x03,
+        // Ctrl+L=0x0C, Ctrl+D=0x04 и т.д. (код KEY_A..KEY_Z == ASCII 'A'..'Z').
+        while let Some(key) = rl.get_key_pressed() {
+            let code = key as u32;
+            if ctrl && (65..=90).contains(&code) {
+                pty.write_input(&[(code - 64) as u8]);
+            }
+        }
+
+        // Печатные символы (Unicode, с учётом раскладки и Shift). Очередь тоже
+        // осушаем всегда; при Ctrl символы не шлём — это комбинации, не текст.
+        while let Some(ch) = rl.get_char_pressed() {
+            if !ctrl {
+                let mut buf = [0u8; 4];
+                pty.write_input(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+
+        // Спец-клавиши -> VT-последовательности (с авто-повтором при удержании).
+        // Backspace шлём как DEL (0x7f) — то, что ждёт PSReadLine под ConPTY.
+        const SPECIAL: &[(KeyboardKey, &[u8])] = &[
+            (KeyboardKey::KEY_ENTER, b"\r"),
+            (KeyboardKey::KEY_KP_ENTER, b"\r"),
+            (KeyboardKey::KEY_BACKSPACE, b"\x7f"),
+            (KeyboardKey::KEY_TAB, b"\t"),
+            (KeyboardKey::KEY_ESCAPE, b"\x1b"),
+            (KeyboardKey::KEY_UP, b"\x1b[A"),
+            (KeyboardKey::KEY_DOWN, b"\x1b[B"),
+            (KeyboardKey::KEY_RIGHT, b"\x1b[C"),
+            (KeyboardKey::KEY_LEFT, b"\x1b[D"),
+            (KeyboardKey::KEY_HOME, b"\x1b[H"),
+            (KeyboardKey::KEY_END, b"\x1b[F"),
+            (KeyboardKey::KEY_DELETE, b"\x1b[3~"),
+            (KeyboardKey::KEY_PAGE_UP, b"\x1b[5~"),
+            (KeyboardKey::KEY_PAGE_DOWN, b"\x1b[6~"),
+        ];
+        for &(key, seq) in SPECIAL {
+            if rl.is_key_pressed(key) || rl.is_key_pressed_repeat(key) {
+                pty.write_input(seq);
+            }
         }
 
         // Дренируем вывод PowerShell за этот кадр и прогоняем через VT-парсер.
