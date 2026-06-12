@@ -786,11 +786,21 @@ impl Renderer {
                     if ch.transform.flip_h { std::mem::swap(&mut u_min, &mut u_max); }
                     if ch.transform.flip_v { std::mem::swap(&mut v_min, &mut v_max); }
 
-                    b.textured_quad(
-                        dst_x, dst_y, tile_w, tile_h,
-                        u_min, v_min, u_max, v_max,
-                        ch.fcolor.r, ch.fcolor.g, ch.fcolor.b, fg_alpha,
-                    );
+                    // Faux-bold для ячеек с залитым фоном (реверс-видео:
+                    // ошибки/выделение/курсор): рисуем глиф несколько раз со
+                    // сдвигом в 1px — штрихи толще, тёмный глиф читается на
+                    // ярком фоне даже сквозь свечение. Обычный текст (фон
+                    // прозрачный) рисуется один раз, без утолщения.
+                    const BOLD: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+                    const PLAIN: &[(f32, f32)] = &[(0.0, 0.0)];
+                    let offsets = if ch.bcolor.a > 0 { BOLD } else { PLAIN };
+                    for &(ox, oy) in offsets {
+                        b.textured_quad(
+                            dst_x + ox, dst_y + oy, tile_w, tile_h,
+                            u_min, v_min, u_max, v_max,
+                            ch.fcolor.r, ch.fcolor.g, ch.fcolor.b, fg_alpha,
+                        );
+                    }
                 }
             }
         }

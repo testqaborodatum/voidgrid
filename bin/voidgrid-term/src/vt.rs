@@ -23,14 +23,18 @@ struct TermState {
     rows: u32,
     cx: u32,
     cy: u32,
-    /// Текущий цвет печати: либо `primary` (обычный текст), либо `accent`
-    /// (ошибки). Терминал монохромный — других цветов не бывает.
-    fg: Color,
-    bg: Color,
-    /// Основной фосфор (выбранный цвет) и контрастный (для ошибок).
+    /// Основной фосфорный цвет (выбранный). Терминал монохромный — весь текст
+    /// печатается им; «ошибки» рисуются реверс-видео.
     primary: Color,
-    accent: Color,
+    /// Фон ЛЮБОЙ инверсии (ошибка/выделение/курсор). Обычно = primary, но может
+    /// быть чуть тусклее, чтобы у инвертированных блоков было меньше свечения.
+    invert_bg: Color,
+    /// Цвет «прорези» глифа в реверс-видео (= фон окна).
+    dark: Color,
     default_bg: Color,
+    /// Текущий режим печати: false — обычный (фосфор на прозрачном), true —
+    /// ошибка: инверсия (фон=фосфор, глиф=dark). Включается на «красный» SGR.
+    inverse: bool,
     saved: Option<(u32, u32)>,
     /// Видимость курсора (DECTCEM, ?25h/l).
     cursor_visible: bool,
@@ -47,7 +51,8 @@ impl Term {
         cols: u32,
         rows: u32,
         primary: Color,
-        accent: Color,
+        invert_bg: Color,
+        dark: Color,
         default_bg: Color,
     ) -> Self {
         Self {
@@ -58,11 +63,11 @@ impl Term {
                 rows,
                 cx: 0,
                 cy: 0,
-                fg: primary,
-                bg: default_bg,
                 primary,
-                accent,
+                invert_bg,
+                dark,
                 default_bg,
+                inverse: false,
                 saved: None,
                 cursor_visible: true,
                 sel: None,
@@ -80,28 +85,25 @@ impl Term {
         self.state.cy = self.state.cy.min(self.state.rows - 1);
     }
 
-    /// Сменить фосфорную пару (основной/контрастный) на лету и перекрасить
-    /// уже выведенный текст: обычные ячейки -> новый primary, ошибки -> accent.
-    pub fn set_colors(&mut self, grids: &mut Grids, primary: Color, accent: Color) {
-        let (old_p, old_a) = (self.state.primary, self.state.accent);
-
-        // Текущий SGR-цвет следует за своим «ведром».
-        self.state.fg = if color_eq(self.state.fg, old_a) { accent } else { primary };
+    /// Сменить фосфорную пару (основной цвет + фон инверсии) на лету и
+    /// перекрасить уже выведенное: обычный текст несёт цвет в fcolor,
+    /// инвертированные ячейки (ошибки/выделение) — в bcolor.
+    pub fn set_color(&mut self, grids: &mut Grids, primary: Color, invert_bg: Color) {
+        let (old_p, old_i) = (self.state.primary, self.state.invert_bg);
         self.state.primary = primary;
-        self.state.accent = accent;
+        self.state.invert_bg = invert_bg;
 
         let (w, h, buf) = (self.state.cols, self.state.rows, self.state.buf);
         for y in 0..h {
             for x in 0..w {
                 if let Some(mut c) = grids.get(buf).and_then(|b| b.get(x, y)) {
-                    let new = if color_eq(c.fcolor, old_a) {
-                        accent
-                    } else if color_eq(c.fcolor, old_p) {
-                        primary
+                    if color_eq(c.fcolor, old_p) {
+                        c.fcolor = primary;
+                    } else if color_eq(c.bcolor, old_i) {
+                        c.bcolor = invert_bg;
                     } else {
                         continue;
-                    };
-                    c.fcolor = new;
+                    }
                     grids.set_char(buf, x, y, c);
                 }
             }
@@ -135,30 +137,30 @@ impl Term {
     /// Наложить overlay перед отрисовкой кадра: при активном выделении —
     /// реверс-видео по диапазону, иначе мигающий блок-курсор. Под перекрытыми
     /// ячейками сохраняем оригиналы — вернуть их надо [`Self::clear_overlay`].
-    pub fn apply_overlay(&mut self, grids: &mut Grids, blink_on: bool, dark: Color) {
+    pub fn apply_overlay(&mut self, grids: &mut Grids, blink_on: bool) {
         let cells = self.state.cols * self.state.rows;
         if let Some((a, h)) = self.state.sel {
             let (lo, hi) = (a.min(h), a.max(h));
             for idx in lo..=hi.min(cells.saturating_sub(1) as usize) {
                 let x = (idx as u32) % self.state.cols;
                 let y = (idx as u32) / self.state.cols;
-                self.reverse_cell(grids, x, y, dark);
+                self.reverse_cell(grids, x, y);
             }
         } else if self.state.cursor_visible && blink_on {
             let x = self.state.cx.min(self.state.cols - 1);
             let y = self.state.cy.min(self.state.rows - 1);
-            self.reverse_cell(grids, x, y, dark);
+            self.reverse_cell(grids, x, y);
         }
     }
 
     /// Перекрасить ячейку в реверс-видео (фон = фосфор, глиф тёмный), сохранив
     /// оригинал для восстановления.
-    fn reverse_cell(&mut self, grids: &mut Grids, x: u32, y: u32, dark: Color) {
+    fn reverse_cell(&mut self, grids: &mut Grids, x: u32, y: u32) {
         let buf = self.state.buf;
         if let Some(under) = grids.get(buf).and_then(|b| b.get(x, y)) {
             let mut block = under.clone();
-            block.bcolor = self.state.primary;
-            block.fcolor = dark;
+            block.bcolor = self.state.invert_bg;
+            block.fcolor = self.state.dark;
             self.state.overlay.push((x, y, under));
             grids.set_char(buf, x, y, block);
         }
@@ -199,7 +201,13 @@ impl<'a> Performer<'a> {
             self.s.cx = 0;
             self.line_feed();
         }
-        let c = Character::new(ch as u32, 0, self.s.fg, self.s.bg);
+        // Обычный текст: фосфор на прозрачном. Ошибка (inverse): реверс-видео —
+        // фон=invert_bg, глиф=dark (как выделение).
+        let c = if self.s.inverse {
+            Character::new(ch as u32, 0, self.s.dark, self.s.invert_bg)
+        } else {
+            Character::new(ch as u32, 0, self.s.primary, self.s.default_bg)
+        };
         self.g.set_char(self.s.buf, self.s.cx, self.s.cy, c);
         self.s.cx += 1;
     }
@@ -281,31 +289,30 @@ impl<'a> Performer<'a> {
         }
     }
 
-    /// SGR в монохромной модели: терминал рисует всё основным фосфором
-    /// (`primary`), и только «красный» (ошибки PowerShell) — контрастным
-    /// (`accent`). Фоновые цвета игнорируем — фон всегда прозрачный.
+    /// SGR в монохромной модели: весь текст рисуется основным фосфором, и
+    /// только «красный» (ошибки PowerShell) включает инверсию — реверс-видео
+    /// тем же цветом. Конкретные цвета и фон игнорируем.
     fn sgr(&mut self, v: &[u16]) {
         if v.is_empty() {
-            self.s.fg = self.s.primary;
+            self.s.inverse = false;
             return;
         }
         let mut i = 0;
         while i < v.len() {
             match v[i] {
-                0 | 39 => self.s.fg = self.s.primary,
-                31 | 91 => self.s.fg = self.s.accent,            // красный -> ошибка
-                30 | 32..=37 | 90 | 92..=97 => self.s.fg = self.s.primary,
+                0 | 39 => self.s.inverse = false,
+                31 | 91 => self.s.inverse = true,                // красный -> ошибка
+                30 | 32..=37 | 90 | 92..=97 => self.s.inverse = false,
                 38 => {
                     if let Some(&kind) = v.get(i + 1) {
                         if kind == 5 && i + 2 < v.len() {
                             let n = v[i + 2];
-                            self.s.fg = if n == 1 || n == 9 { self.s.accent } else { self.s.primary };
+                            self.s.inverse = n == 1 || n == 9;
                             i += 3;
                             continue;
                         } else if kind == 2 && i + 4 < v.len() {
                             let (r, g, b) = (v[i + 2], v[i + 3], v[i + 4]);
-                            let red = r >= 128 && r > g + 40 && r > b + 40;
-                            self.s.fg = if red { self.s.accent } else { self.s.primary };
+                            self.s.inverse = r >= 128 && r > g + 40 && r > b + 40;
                             i += 5;
                             continue;
                         }
@@ -382,8 +389,7 @@ impl<'a> Perform for Performer<'a> {
             b'c' => {                                            // RIS — полный сброс
                 self.s.cx = 0;
                 self.s.cy = 0;
-                self.s.fg = self.s.primary;
-                self.s.bg = self.s.default_bg;
+                self.s.inverse = false;
                 self.clear_cells(0, 0, self.s.cols - 1, self.s.rows - 1);
             }
             _ => {}

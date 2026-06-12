@@ -64,12 +64,18 @@ fn main() {
     // оранжевый сматчен по скриншоту монитора (#FF6600).
     const PHOSPHOR_GREEN: Color = Color::new(0, 255, 127, 255);
     const PHOSPHOR_AMBER: Color = Color::new(255, 102, 0, 255);
+    // Фон инверсии для зелёного — приглушён до ~0.85 от полного цвета (свечение
+    // ∝ цвет², т.е. ~−28% bloom против полного; два шага по ~15%). Меньше
+    // свечения у инвертированных блоков: ошибки/выделение/курсор. У оранжевого —
+    // без изменений (фон инверсии = сам цвет).
+    const PHOSPHOR_GREEN_INV: Color = Color::new(0, 216, 108, 255);
     // Фон окна (и «прорезь» глифа под курсором/выделением в реверс-видео).
     const WINDOW_BG: Color = Color::new(8, 8, 8, 255);
     let default_bg = Color::BLANK;
     let mut green_active = true;
-    // primary — выбранный цвет, accent — контрастный (для ошибок).
-    let mut term = Term::new(term_buf, COLS, ROWS, PHOSPHOR_GREEN, PHOSPHOR_AMBER, default_bg);
+    // primary — выбранный фосфор; PHOSPHOR_GREEN_INV — фон инверсии (тусклее);
+    // WINDOW_BG — «прорезь» глифа в реверс-видео.
+    let mut term = Term::new(term_buf, COLS, ROWS, PHOSPHOR_GREEN, PHOSPHOR_GREEN_INV, WINDOW_BG, default_bg);
 
     // CRT-шейдеры (scanline + chromatic) подключены к term_buf в манифесте.
     // scanline.fs питается auto-uniform'ами (time/resolution), а chromatic.fs
@@ -102,16 +108,16 @@ fn main() {
 
     // --- Главный цикл ---
     while !rl.window_should_close() {
-        // F2 — переключение фосфора на лету. primary↔accent меняются местами:
-        // основной текст принимает выбранный цвет, ошибки — контрастный.
+        // F2 — переключение фосфора на лету (зелёный ↔ оранжевый). Весь текст
+        // (и инвертированные ошибки/выделение) перекрашивается в новый цвет.
         if rl.is_key_pressed(KeyboardKey::KEY_F2) {
             green_active = !green_active;
-            let (primary, accent, glow_amt) = if green_active {
-                (PHOSPHOR_GREEN, PHOSPHOR_AMBER, GLOW_GREEN)
+            let (primary, invert_bg, glow_amt) = if green_active {
+                (PHOSPHOR_GREEN, PHOSPHOR_GREEN_INV, GLOW_GREEN)
             } else {
-                (PHOSPHOR_AMBER, PHOSPHOR_GREEN, GLOW_AMBER)
+                (PHOSPHOR_AMBER, PHOSPHOR_AMBER, GLOW_AMBER)
             };
-            term.set_colors(&mut vg.grids, primary, accent);
+            term.set_color(&mut vg.grids, primary, invert_bg);
             vg.grids.assets.set_shader_float(glow, "bloomIntensity", glow_amt);
         }
 
@@ -207,7 +213,7 @@ fn main() {
         // (он запекается в текстуру и тоже светится через шейдеры), затем
         // восстанавливаем перекрытые ячейки.
         let blink_on = (vg.renderer.shader_time() * 2.0) as i64 % 2 == 0;
-        term.apply_overlay(&mut vg.grids, blink_on, WINDOW_BG);
+        term.apply_overlay(&mut vg.grids, blink_on);
 
         vg.render_offscreen(&mut rl, &thread, &render_list);
 

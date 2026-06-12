@@ -17,15 +17,15 @@ const float GOLDEN_ANGLE = 2.39996323;
 // --- НАСТРОЙКИ СВЕТА И ЭКСПОЗИЦИИ ---
 // bloomIntensity вынесен в uniform (см. выше) — приложение задаёт разную силу
 // для зелёного и оранжевого фосфора.
-const float threshold = 0.35;       // Низкий порог: и оранжевый фосфор (luma~0.5),
-                                    // и зелёный (luma~0.75) дают ореол. Формула luma
-                                    // сильно весит зелёный, поэтому при 0.55 оранжевый
-                                    // не проходил порог и не светился.
+const float threshold = 0.18;       // Порог считается по ЛИНЕЙНОЙ яркости (после
+                                    // pow(gamma)). Оранжевый (255,102,0) линейно
+                                    // даёт luma~0.33 — при пороге 0.35 он не проходил
+                                    // и не светился. 0.18 пропускает и зелёный (~0.73),
+                                    // и оранжевый; тёмный фон (~0) по-прежнему не цветёт.
 const float gamma = 2;
 
-// --- УПРАВЛЕНИЕ "ПЛЕНКОЙ" (Path to White) ---
-const float exposure = 1.2;         
-const float whitePoint = 2.0;       // Яркость, при которой цвет выжигается в чисто белый
+// --- ЭКСПОЗИЦИЯ ---
+const float exposure = 1.2;
 
 float luminance(vec3 color) {
     return dot(color, vec3(0.2126, 0.7152, 0.0722));
@@ -67,18 +67,10 @@ void main()
 
     // 3. Собираем линейный свет
     vec3 bloomLin = (sumRgb / totalWeight) * bloomIntensity;
-    
-    // Складываем с оригиналом и применяем экспозицию
+
+    // Складываем с оригиналом и применяем экспозицию (аддитивно).
+    // Без «path to white» — монохром не выгорает в белый, просто клампим.
     vec3 resultLin = (sourceLin + bloomLin) * exposure;
-
-    // --- 4. PATH TO WHITE (Стиль AgX) ---
-    // Если линейная яркость пикселя выше 1.0, он начинает терять насыщенность
-    // и стремительно выцветать в чистый белый к моменту достижения whitePoint.
-    float currentLuma = luminance(resultLin);
-    float desat = smoothstep(1.0, whitePoint, currentLuma);
-    resultLin = mix(resultLin, vec3(currentLuma), desat);
-
-    // Защита от значений > 1.0 перед выводом на экран
     resultLin = clamp(resultLin, 0.0, 1.0);
 
     // --- 5. ВОЗВРАТ В sRGB ---
